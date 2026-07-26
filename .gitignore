@@ -1,0 +1,13 @@
+node_modules/
+dist/
+release/
+coverage/
+*.log
+.DS_Store
+.env
+.openforge.json
+
+# Local, machine-specific and scratch files
+.claude/settings.local.json
+.tmp-home/
+*.tmp
