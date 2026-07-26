@@ -66,6 +66,20 @@ Change tracking is delegated to git (`core/git` + the `git_diff` tool + the Chan
 
 `OPENFORGE.md` / `.openforge/instructions.md` / `AGENTS.md` / `.github/copilot-instructions.md` (first match wins) are loaded at engine start and injected into the system prompt inside a `<project_instructions>` block. They are repository content, therefore untrusted: the prompt frames them as guidance that can never widen the agent's permissions, and they are size-capped so a large file cannot crowd out the project map.
 
+## MCP (`core/mcp`)
+
+`McpClient` is a JSON-RPC 2.0 client over a child process's stdio (newline-framed, per the MCP stdio transport). `McpManager` runs several of them, namespaces their tools as `mcp__<server>__<tool>` and routes calls back. The engine resolves MCP tools *after* the built-in switch, so a server can never shadow a built-in tool.
+
+Failure is contained by design: a server that will not start, answers too slowly or dies mid-session loses its tools and is reported through a `status` event plus an `mcp_connect_failed` audit row — the run continues on the built-ins. `mcpServers` is in `PROJECT_CONFIG_BLOCKED_FIELDS`, because an entry names an executable and a project-level config is attacker-controlled in any cloned repository.
+
+## Subagents (`core/agent/subagent.ts`)
+
+The `task` tool runs a nested `Agent` with its own transcript and returns only a summary, trading a second model call for context the parent keeps. Recursion is bounded by construction — the subagent's tool list has `task` filtered out — and `research` mode further restricts it to read-only tools. It shares the parent's abort signal and storage, so Stop and the cost budget still apply.
+
+## Streaming (`core/providers/http.ts`)
+
+`postSse` consumes a Server-Sent Events response, reassembling frames across chunk boundaries. Unlike `postJson` it only retries failures that happen *before* the first byte: replaying a partially consumed stream would duplicate output the user already saw. `Provider.stream()` is optional; the agent falls back to `complete()` when a provider does not implement it, and marks the final `assistant` event `streamed: true` so a renderer does not print the answer twice.
+
 ## Tool system (`core/tools`)
 
 `definitions.ts` holds the JSON schemas (the model's manual); `executor.ts` implements them. Every filesystem path passes through `SecurityGuard.resolvePath` and every command through `SecurityGuard.approveCommand`. Adding a tool = one schema + one dispatch case + tests.

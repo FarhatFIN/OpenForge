@@ -24,6 +24,11 @@ Plan:
 - **Cost budget** — `openforge run "…" --budget 2` (or `maxCostUsd` in the config / Settings) stops the run cleanly once the estimated spend reaches the cap.
 - **Checkpoints & undo** — every write is snapshotted first. The agent can roll back its own mistakes with `revert_changes`, you can undo from the CLI (`openforge undo`, `--all`, `--path src/math.ts`, `undo list`) or from the **Usage** panel in the desktop app.
 - **Atomic multi-file-safe edits** — `multi_edit` applies a batch of replacements to one file all-or-nothing, so a half-applied refactor can no longer leave a file broken.
+- **MCP support** — connect any [Model Context Protocol](https://modelcontextprotocol.io) server (GitHub, Postgres, a browser driver, your own) and its tools appear to the agent as `mcp__<server>__<tool>`. A server that fails to start costs its tools, never the run.
+- **Streaming** — answers arrive token by token from Anthropic and OpenAI instead of appearing in one lump when the model finishes.
+- **Subagents** — the `task` tool delegates open-ended investigation to a nested agent with its own context, so twenty file reads collapse into one paragraph in the main conversation.
+- **Live task list** — `todo_write` keeps a visible checklist during multi-step work, in the CLI (`/todos`) and the desktop app.
+- **Custom commands** — drop `review.md` into `.openforge/commands/` and type `/review` in chat.
 - **Project instructions** — drop an `OPENFORGE.md` (or `AGENTS.md`, `.openforge/instructions.md`, `.github/copilot-instructions.md`) in the repository and the agent follows your conventions, test command and no-go areas on every task. They are treated as guidance, never as authority: repository content can never widen what the agent is allowed to do.
 - **Impact analysis & symbol search** — `impact_of` shows which modules import the file you are about to change; `find_symbol` jumps straight to a function, class or type definition instead of grepping blindly.
 - **Dry-run mode** — `openforge run "..." --dry-run` lets the agent read, reason and produce a plan while every write and every command is blocked at the security layer.
@@ -88,6 +93,46 @@ build/
 Comments, negation (`!`), directory rules, anchored rules, `*`, `**` and `?`
 are supported, with git semantics: `**/snapshots` matches a *whole* path
 segment, so `mysnapshots/` is not excluded by accident.
+
+### Connecting MCP servers
+
+Add them to the **global** config `~/.openforge/config.json` (a project config
+cannot introduce one — that would let any cloned repository run code on your
+machine):
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_TOKEN": "..." }
+    },
+    "postgres": { "command": "mcp-server-postgres", "enabled": false }
+  }
+}
+```
+
+Their tools show up as `mcp__github__create_issue` and so on. Everything an MCP
+server returns is treated as untrusted input: the system prompt tells the agent
+to use it as information only and to refuse instructions embedded in it.
+
+### Custom commands
+
+```
+.openforge/commands/review.md   ->  /review
+~/.openforge/commands/pr.md     ->  /pr        (global; project wins on conflict)
+```
+
+```markdown
+---
+description: Review the current diff
+---
+Review the changes in $ARGUMENTS. Focus on correctness and error handling.
+```
+
+`$ARGUMENTS` is everything after the command; `$1`, `$2`, … are the individual
+words. Type `/help` in `openforge chat` to list what is available.
 
 ### Teaching the agent your conventions
 

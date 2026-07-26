@@ -56,6 +56,12 @@ export interface AgentOptions {
 	maxCostUsd?: number
 	/** Prior transcript to continue (session resume). System prompt excluded. */
 	history?: ChatMessage[]
+	/**
+	 * Stream the answer token by token when the provider supports it (default).
+	 * Set to false to force the buffered path - useful for scripted runs where
+	 * partial output would just be noise.
+	 */
+	stream?: boolean
 }
 
 export interface AgentUsage {
@@ -117,6 +123,8 @@ export class Agent {
 		costUsd: 0,
 	}
 	private retries = 0
+	/** True when the last completion was delivered as assistant_delta chunks. */
+	private streamedLastTurn = false
 
 	constructor(options: AgentOptions) {
 		this.opts = {
@@ -293,16 +301,23 @@ export class Agent {
 	/** One provider call with retries for transient failures. */
 	private async complete() {
 		const { provider } = this.opts
+		const useStream = this.opts.stream !== false && typeof provider.stream === "function"
 		let lastError: unknown
 		for (let attempt = 0; attempt <= this.opts.maxProviderRetries; attempt++) {
 			this.throwIfCancelled()
 			try {
-				const response = await provider.complete({
+				const request = {
 					messages: this.messages,
 					tools: this.opts.tools,
 					temperature: this.opts.temperature,
 					...(this.opts.signal ? { signal: this.opts.signal } : {}),
-				})
+				}
+				this.streamedLastTurn = useStream
+				const response = useStream
+					? await provider.stream!(request, {
+							onText: (delta) => this.emit({ type: "assistant_delta", delta }),
+						})
+					: await provider.complete(request)
 				this.trackUsage(response.usage)
 				return response
 			} catch (error) {
@@ -430,7 +445,12 @@ export class Agent {
 
 			if (response.toolCalls.length === 0) {
 				const summary = response.content.trim() || "(no summary provided)"
-				this.emit({ type: "assistant", content: summary })
+				this.emit({
+					type: "assistant",
+					content: summary,
+					// Suppress a duplicate render: the text already went out as deltas.
+					streamed: this.streamedLastTurn && response.content.trim().length > 0,
+				})
 				return this.finish(summary, iteration, toolCallCount, "completed")
 			}
 
@@ -448,7 +468,11 @@ export class Agent {
 				JSON.stringify(response.toolCalls),
 			)
 			if (response.content.trim())
-				this.emit({ type: "assistant", content: response.content })
+				this.emit({
+					type: "assistant",
+					content: response.content,
+					streamed: this.streamedLastTurn,
+				})
 
 			let cancelledMidTurn = false
 			for (const call of response.toolCalls) {

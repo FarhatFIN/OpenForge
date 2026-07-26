@@ -209,6 +209,48 @@ Three more findings and the features that came out of them
 | 12 | Storage (JSON backend) | Every message rewrote the entire history file, so a long session did quadratic I/O on the fallback backend. | Writes are coalesced (50 ms, unref'd timer) and always flushed on `close()`. Audit entries stay write-through: a crash must not erase the record of what the agent did. |
 | 13 | Desktop terminal | No command history — every re-run had to be retyped. | ↑/↓ recall the last 100 commands, shell-style. |
 
+## Closing the gap with OpenCode
+
+Five capabilities that OpenCode had and OpenForge did not
+(**127 tests, 0 failures**, 26 of them new).
+
+### MCP client
+JSON-RPC 2.0 over a child process's stdio. External tools appear to the agent
+as `mcp__<server>__<tool>`; the tested failure modes are the ones that actually
+bite in production — a server that prints a banner before speaking protocol, one
+that never answers, one that dies mid-session, and one bad server among several
+good ones. None of them can take the run down.
+
+Security: `mcpServers` joined `PROJECT_CONFIG_BLOCKED_FIELDS`. An entry names an
+executable to spawn, so allowing a project-level `.openforge.json` to add one
+would have meant arbitrary code execution just from opening a cloned repository —
+the same class of bug the earlier audit found in `autoApprove`. Results from an
+MCP server are framed in the prompt as untrusted data with an explicit
+instruction to refuse commands embedded in them.
+
+### Streaming
+`postSse` plus `Provider.stream()` for Anthropic and OpenAI. Retries stop once
+the first byte arrives, because replaying a half-consumed stream duplicates
+output the user has already read. The final `assistant` event carries
+`streamed: true` so renderers do not print the answer a second time.
+
+### Subagents
+The `task` tool delegates open-ended investigation to a nested agent that
+reports back a summary. Recursion is impossible by construction (the subagent's
+tool list has `task` removed), `research` mode is read-only, and the subagent
+inherits the parent's abort signal and cost budget.
+
+### Live task list
+`todo_write` / `todo_read`. The whole list is sent on every update — an
+incremental API would drift the moment one write was lost to a retry. Two items
+`in_progress` produces a nudge rather than a rejection, because rejecting the
+write would leave the user staring at a stale list.
+
+### Custom commands
+`.openforge/commands/*.md` → `/name`, with `$ARGUMENTS` and `$1..$9`
+substitution, optional front-matter description, and project files overriding
+global ones.
+
 ### 7. Project instructions (`OPENFORGE.md` / `AGENTS.md`)
 A repository can ship its conventions, test command and no-go areas, and the
 agent follows them on every task instead of rediscovering them. The first of

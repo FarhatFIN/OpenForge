@@ -213,6 +213,65 @@ export function builtinToolDefinitions(): ToolDefinition[] {
 			},
 		},
 		{
+			name: "task",
+			description:
+				"Delegate a self-contained piece of work to a subagent that has its own context and reports back a summary. Use it for open-ended investigation ('find every place X is validated', 'work out why test Y is flaky') where reading many files would otherwise crowd out your own context. Do NOT use it for work you can finish in one or two tool calls, and do not use it to avoid making a decision: the subagent cannot ask you anything and you cannot talk to it again.",
+			parameters: {
+				type: "object",
+				properties: {
+					description: {
+						type: "string",
+						description: "Short label for the delegated work (3-8 words), shown to the user.",
+					},
+					prompt: {
+						type: "string",
+						description:
+							"The full assignment. The subagent sees ONLY this text plus the project map, so restate every fact it needs and say exactly what to report back.",
+					},
+					mode: {
+						type: "string",
+						enum: ["research", "general"],
+						description:
+							"research (default): read-only investigation. general: the subagent may also edit files and run commands.",
+					},
+				},
+				required: ["description", "prompt"],
+			},
+		},
+		{
+			name: "todo_write",
+			description:
+				"Record or update your task list for multi-step work. Send the WHOLE list every time: it replaces the previous one. Mark exactly one item in_progress while you work on it and flip it to completed as soon as it is done, before starting the next. Skip it for single-step tasks.",
+			parameters: {
+				type: "object",
+				properties: {
+					todos: {
+						type: "array",
+						description: "The complete task list, in execution order.",
+						items: {
+							type: "object",
+							properties: {
+								content: { type: "string", description: "What needs to be done." },
+								status: {
+									type: "string",
+									enum: ["pending", "in_progress", "completed"],
+									description: "Current state of this item.",
+								},
+							},
+							required: ["content", "status"],
+						},
+					},
+				},
+				required: ["todos"],
+			},
+		},
+		{
+			name: "todo_read",
+			description:
+				"Read back your current task list. Use it after a long stretch of tool calls to re-check what is still outstanding.",
+			parameters: { type: "object", properties: {} },
+		},
+		{
 			name: "create_plan",
 			description:
 				"Record your step-by-step plan BEFORE making changes. Call it once per task with a short list of concrete steps.",

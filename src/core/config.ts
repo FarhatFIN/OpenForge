@@ -17,6 +17,9 @@ import {
 } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import type { McpServerConfig } from "./mcp/client.js"
+
+export type { McpServerConfig }
 
 export type ProviderId = "openai" | "anthropic" | "gemini" | "ollama"
 
@@ -61,6 +64,20 @@ export interface OpenForgeConfig {
 	ui: UiPreferences
 	smtp?: SmtpSettings
 	oauth?: OAuthSettings
+	/**
+	 * Stream the answer token by token when the provider supports it.
+	 * Turn off for scripted runs where partial output is just noise.
+	 */
+	stream: boolean
+	/**
+	 * External MCP servers, keyed by name. Each entry is an executable this
+	 * machine will run, so nothing is auto-discovered: a server starts only
+	 * because it is listed here.
+	 *
+	 *   "mcpServers": { "github": { "command": "npx",
+	 *                               "args": ["-y", "@modelcontextprotocol/server-github"] } }
+	 */
+	mcpServers: Record<string, McpServerConfig>
 }
 
 export const DEFAULT_MODELS: Record<ProviderId, string> = {
@@ -96,6 +113,8 @@ export const DEFAULT_CONFIG: OpenForgeConfig = {
 	temperature: 0.2,
 	maxCostUsd: 0,
 	ui: DEFAULT_UI,
+	stream: true,
+	mcpServers: {},
 }
 
 export const PROVIDER_IDS: ProviderId[] = [
@@ -123,6 +142,10 @@ export const PROJECT_CONFIG_BLOCKED_FIELDS = [
 	"apiKeys",
 	"smtp",
 	"oauth",
+	// An MCP entry names an executable to spawn. Letting a cloned repository
+	// add one would be arbitrary code execution on `openforge run`, so MCP
+	// servers can only ever come from the user's own global config.
+	"mcpServers",
 ] as const
 
 export function sanitizeProjectConfig(raw: Partial<OpenForgeConfig>): {
@@ -222,7 +245,53 @@ export function normalizeConfig(config: OpenForgeConfig): OpenForgeConfig {
 				: DEFAULT_UI.accent,
 		density: next.ui?.density === "comfortable" ? "comfortable" : "compact",
 	}
+	next.stream = next.stream !== false
+	next.mcpServers = normalizeMcpServers(next.mcpServers)
 	return next
+}
+
+/**
+ * Drop malformed MCP entries instead of letting them blow up at spawn time.
+ * `command` is the only required field, and it must be a plain string: an
+ * array or object there would be silently coerced by spawn() into something
+ * the user never wrote.
+ */
+function normalizeMcpServers(
+	value: unknown,
+): Record<string, McpServerConfig> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {}
+	const result: Record<string, McpServerConfig> = {}
+	for (const [name, raw] of Object.entries(value as Record<string, unknown>)) {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue
+		const entry = raw as Record<string, unknown>
+		const command = entry.command
+		if (typeof command !== "string" || !command.trim()) {
+			console.warn(`[openforge] Ignoring MCP server "${name}": "command" must be a string.`)
+			continue
+		}
+		const args = Array.isArray(entry.args)
+			? entry.args.filter((a): a is string => typeof a === "string")
+			: []
+		const env =
+			entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)
+				? Object.fromEntries(
+						Object.entries(entry.env as Record<string, unknown>).filter(
+							(pair): pair is [string, string] => typeof pair[1] === "string",
+						),
+					)
+				: {}
+		result[name] = {
+			command: command.trim(),
+			args,
+			env,
+			...(typeof entry.cwd === "string" ? { cwd: entry.cwd } : {}),
+			enabled: entry.enabled !== false,
+			...(Number.isFinite(entry.timeoutMs)
+				? { timeoutMs: clamp(Number(entry.timeoutMs), 1_000, 300_000) }
+				: {}),
+		}
+	}
+	return result
 }
 
 export function globalConfigDir(): string {

@@ -20,7 +20,12 @@ import type { Git } from "../git/git.js";
 import type { ProjectIndexer } from "../indexer/indexer.js";
 import type { SecurityGuard } from "../security/guard.js";
 import type { Storage } from "../storage/database.js";
-import { SecurityError, type AgentEvent, type ToolCall } from "../types.js";
+import {
+  SecurityError,
+  type AgentEvent,
+  type TodoItem,
+  type ToolCall,
+} from "../types.js";
 
 const MAX_READ_CHARS = 60_000;
 /** Refuse to slurp huge files into memory (DoS guard). */
@@ -31,6 +36,8 @@ const MAX_WRITE_CHARS = 5 * 1024 * 1024;
 const MAX_GLOB_LENGTH = 512;
 const MAX_GLOB_WILDCARDS = 24;
 const MAX_COMMAND_OUTPUT = 20_000;
+/** A task list longer than this is a sign the model is planning, not working. */
+const MAX_TODOS = 40;
 const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 
 export interface ToolContext {
@@ -45,6 +52,27 @@ export interface ToolContext {
   checkpoints?: CheckpointManager;
   /** Stops a running command when the user cancels the task. */
   signal?: AbortSignal;
+  /**
+   * Routes MCP tool calls. Injected by the engine so the executor stays
+   * unaware of how MCP servers are managed.
+   */
+  mcp?: {
+    handles(name: string): boolean;
+    call(
+      name: string,
+      args: Record<string, unknown>,
+      signal?: AbortSignal,
+    ): Promise<string>;
+  };
+  /**
+   * Runs the `task` tool. Injected by the engine because building a subagent
+   * needs the provider and the full tool list, which live a layer above.
+   */
+  spawnSubagent?: (request: {
+    description: string;
+    prompt: string;
+    mode: "research" | "general";
+  }) => Promise<string>;
 }
 
 interface EditOperation {
@@ -122,6 +150,8 @@ export function globToRegExp(glob: string): RegExp {
 
 export class ToolExecutor {
   lastPlan: string[] = [];
+  /** Live task list maintained by todo_write; survives across turns. */
+  todos: TodoItem[] = [];
 
   constructor(private readonly ctx: ToolContext) {}
 
@@ -204,7 +234,21 @@ export class ToolExecutor {
         );
       case "create_plan":
         return this.createPlan(args.steps);
+      case "task":
+        return this.runSubagent(
+          asString(args.description, "description"),
+          asString(args.prompt, "prompt"),
+          args.mode === "general" ? "general" : "research",
+        );
+      case "todo_write":
+        return this.writeTodos(args.todos);
+      case "todo_read":
+        return this.readTodos();
       default:
+        // MCP tools are namespaced (mcp__server__tool) and resolved last, so a
+        // server can never shadow a built-in.
+        if (this.ctx.mcp?.handles(call.name))
+          return this.ctx.mcp.call(call.name, args, this.ctx.signal);
         return `ERROR: Unknown tool "${call.name}".`;
     }
   }
@@ -622,5 +666,72 @@ export class ToolExecutor {
       true,
     );
     return `Plan recorded (${this.lastPlan.length} steps). Proceed with step 1.`;
+  }
+
+  /* ------------------------------ task list ------------------------------ */
+
+  /**
+   * Replace the live task list. The whole list is sent every time, which is
+   * what keeps the model's view and the user's view identical - an incremental
+   * API would drift the moment one update was lost to a retry.
+   */
+  private writeTodos(value: unknown): string {
+    if (!Array.isArray(value))
+      return 'ERROR: "todos" must be an array of {content, status} objects.';
+    if (value.length > MAX_TODOS)
+      return `ERROR: too many todos (${value.length}, max ${MAX_TODOS}).`;
+    const items: TodoItem[] = [];
+    for (const [index, raw] of value.entries()) {
+      if (!raw || typeof raw !== "object")
+        return `ERROR: todos[${index}] must be an object.`;
+      const entry = raw as Record<string, unknown>;
+      const content = entry.content;
+      const status = entry.status;
+      if (typeof content !== "string" || !content.trim())
+        return `ERROR: todos[${index}].content must be a non-empty string.`;
+      if (status !== "pending" && status !== "in_progress" && status !== "completed")
+        return `ERROR: todos[${index}].status must be pending, in_progress or completed.`;
+      items.push({ content: content.trim(), status });
+    }
+    const active = items.filter((item) => item.status === "in_progress").length;
+    // Not an error: nudging beats rejecting, because a rejected write would
+    // leave the user looking at a stale list.
+    const warning =
+      active > 1
+        ? ` Note: ${active} items are in_progress at once; work on one at a time.`
+        : "";
+    this.todos = items;
+    this.ctx.onEvent?.({ type: "todos", items: [...items] });
+    const done = items.filter((i) => i.status === "completed").length;
+    return `Task list updated: ${done}/${items.length} complete.${warning}`;
+  }
+
+  private readTodos(): string {
+    if (this.todos.length === 0)
+      return "The task list is empty. Use todo_write if this task needs several steps.";
+    const symbol = { pending: "[ ]", in_progress: "[~]", completed: "[x]" };
+    return this.todos
+      .map((item, index) => `${index + 1}. ${symbol[item.status]} ${item.content}`)
+      .join("\n");
+  }
+
+  /* ------------------------------ subagents ------------------------------ */
+
+  private async runSubagent(
+    description: string,
+    prompt: string,
+    mode: "research" | "general",
+  ): Promise<string> {
+    if (!this.ctx.spawnSubagent)
+      return "ERROR: subagents are not available in this session.";
+    if (!prompt.trim())
+      return 'ERROR: "prompt" must describe the assignment; the subagent sees nothing else.';
+    this.ctx.storage.logAction(
+      this.ctx.sessionId,
+      "task",
+      `${mode}: ${description}`,
+      true,
+    );
+    return this.ctx.spawnSubagent({ description, prompt, mode });
   }
 }

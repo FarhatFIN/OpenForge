@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { Agent, type AgentResult } from "./agent/agent.js";
 import { buildSystemPrompt } from "./agent/prompts.js";
 import { loadProjectInstructions } from "./agent/instructions.js";
+import { runSubagent } from "./agent/subagent.js";
+import { McpManager } from "./mcp/manager.js";
 import {
   CheckpointManager,
   type CheckpointEntry,
@@ -30,7 +32,9 @@ import type {
   ApprovalHandler,
   ChatMessage,
   Provider,
+  TodoItem,
   ToolCall,
+  ToolDefinition,
 } from "./types.js";
 
 export interface EngineOptions {
@@ -75,6 +79,9 @@ export class OpenForgeEngine {
   private agent!: Agent;
   private executor!: ToolExecutor;
   private provider!: Provider;
+  /** Built-ins plus whatever the MCP servers contributed. */
+  private tools: ToolDefinition[] = [];
+  private mcp: McpManager | null = null;
   private readonly options: EngineOptions;
   /** Aborted by cancel(); recreated for every run. */
   private abortController: AbortController | null = null;
@@ -127,6 +134,11 @@ export class OpenForgeEngine {
     });
 
     this.indexer.index();
+
+    // External MCP tools are discovered before the agent is built, because the
+    // tool list is fixed for the lifetime of the agent.
+    const mcpTools = await this.connectMcp();
+
     const executor = new ToolExecutor({
       guard: this.guard,
       indexer: this.indexer,
@@ -135,6 +147,8 @@ export class OpenForgeEngine {
       sessionId: this.sessionId,
       onEvent: this.options.onEvent,
       checkpoints: this.checkpoints,
+      ...(this.mcp ? { mcp: this.mcp } : {}),
+      spawnSubagent: (request) => this.spawnSubagent(request),
     });
     this.executor = executor;
 
@@ -159,10 +173,11 @@ export class OpenForgeEngine {
         message: `Using project instructions from ${instructions.source}.`,
       });
 
+    this.tools = [...builtinToolDefinitions(), ...mcpTools];
     this.agent = new Agent({
       provider,
       executor,
-      tools: builtinToolDefinitions(),
+      tools: this.tools,
       storage: this.storage,
       sessionId: this.sessionId,
       systemPrompt: buildSystemPrompt({
@@ -172,6 +187,7 @@ export class OpenForgeEngine {
         platform: process.platform,
         dryRun: this.dryRun,
         instructions,
+        mcpServers: this.mcp ? Object.keys(this.config.mcpServers ?? {}) : [],
       }),
       maxIterations: this.config.maxIterations,
       temperature: this.config.temperature,
@@ -180,12 +196,98 @@ export class OpenForgeEngine {
         ? { maxCostUsd: this.config.maxCostUsd }
         : {}),
       ...(history.length ? { history } : {}),
+      stream: this.config.stream !== false,
     });
     if (history.length)
       this.options.onEvent?.({
         type: "status",
         message: `Resumed session ${this.sessionId} with ${history.length} earlier message(s).`,
       });
+  }
+
+  /**
+   * Start the configured MCP servers and return their tool definitions.
+   * A server that fails to start costs its tools, never the run.
+   */
+  private async connectMcp(): Promise<ToolDefinition[]> {
+    const servers = this.config.mcpServers ?? {};
+    const manager = new McpManager(servers, this.projectRoot);
+    if (!manager.configured) return [];
+    const report = await manager.connect();
+    for (const { server, tools } of report.connected)
+      this.options.onEvent?.({
+        type: "status",
+        message: `MCP server "${server}" connected (${tools} tool(s)).`,
+      });
+    for (const { server, error } of report.failed) {
+      this.options.onEvent?.({
+        type: "status",
+        message: `MCP server "${server}" unavailable: ${error}`,
+      });
+      // Worth an audit row: a server that never starts is a silent capability
+      // gap, and the user should be able to find out why afterwards.
+      this.storage.logAction(this.sessionId, "mcp_connect_failed", `${server}: ${error}`, false);
+    }
+    this.mcp = manager;
+    return manager.toolDefinitions();
+  }
+
+  /**
+   * Run the `task` tool: a nested agent with its own transcript that reports
+   * back a summary. It shares this run's cancellation signal, so Stop stops it
+   * too.
+   */
+  private async spawnSubagent(request: {
+    description: string;
+    prompt: string;
+    mode: "research" | "general";
+  }): Promise<string> {
+    this.options.onEvent?.({
+      type: "subagent",
+      phase: "start",
+      description: request.description,
+    });
+    try {
+      const result = await runSubagent(request, {
+        provider: this.provider,
+        executor: this.executor,
+        storage: this.storage,
+        sessionId: this.sessionId,
+        allTools: this.tools,
+        projectSummary: this.indexer.summary(8_000),
+        maxIterations: Math.max(3, Math.min(this.config.maxIterations, 12)),
+        temperature: this.config.temperature,
+        ...(this.abortController ? { signal: this.abortController.signal } : {}),
+        onEvent: this.options.onEvent,
+      });
+      this.options.onEvent?.({
+        type: "subagent",
+        phase: "end",
+        description: request.description,
+        detail: result.stopped,
+      });
+      // Report an unfinished subagent honestly: the parent must not treat a
+      // truncated investigation as a complete answer.
+      const prefix =
+        result.stopped === "completed"
+          ? ""
+          : `[subagent ended early: ${result.stopped.replace(/_/g, " ")}; the findings below may be incomplete]\n\n`;
+      return prefix + result.summary;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.options.onEvent?.({
+        type: "subagent",
+        phase: "end",
+        description: request.description,
+        detail: "error",
+      });
+      return `ERROR: the subagent failed: ${message}`;
+    }
+  }
+
+  /** The agent's live task list (todo_write). Empty until it writes one. */
+  todos(): TodoItem[] {
+    return [...this.executor.todos];
   }
 
   /**
@@ -405,6 +507,10 @@ export class OpenForgeEngine {
     // Stop whatever is still running before the storage handle goes away,
     // otherwise a late tool result would try to write to a closed database.
     this.cancel();
+    // MCP servers are child processes: leaking them would leave orphans behind
+    // after every run.
+    this.mcp?.close();
+    this.mcp = null;
     this.storage.close();
   }
 }

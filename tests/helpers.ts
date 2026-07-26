@@ -8,6 +8,25 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import type { CompletionResponse } from "../src/core/types.js"
+
+/** A scripted assistant turn with no tool calls. */
+export function text(content: string): CompletionResponse {
+	return { content, toolCalls: [], finishReason: "stop" }
+}
+
+/** A scripted assistant turn that calls one tool. */
+export function toolCall(
+	name: string,
+	args: Record<string, unknown>,
+	content = "",
+): CompletionResponse {
+	return {
+		content,
+		toolCalls: [{ id: `call_${name}_${Math.random().toString(36).slice(2, 8)}`, name, arguments: args }],
+		finishReason: "tool_calls",
+	}
+}
 
 /**
  * Creating a symlink on Windows needs Developer Mode or an elevated shell, so

@@ -24,6 +24,7 @@ import { formatUsd } from "../core/usage/pricing.js"
 import { loadConfig } from "../core/config.js"
 import type { ProviderId } from "../core/config.js"
 import { ProjectIndexer } from "../core/indexer/indexer.js"
+import { expandSlashCommand, loadCustomCommands } from "../core/commands/commands.js"
 import type { AgentEvent, ApprovalRequest } from "../core/types.js"
 import { AuthService, AuthStore, createMailer, allowedProviders, assertProviderAllowed } from "../core/auth/index.js"
 import { NoopProvider } from "../core/providers/index.js"
@@ -90,7 +91,18 @@ function parseArgs(argv: string[]): CliArgs {
 	return args
 }
 
+/** True while a streamed answer is mid-line, so status output can break it cleanly. */
+let streaming = false
+
+/** End the current streamed line before printing anything else. */
+function endStream(): void {
+	if (!streaming) return
+	process.stdout.write("\n")
+	streaming = false
+}
+
 function printEvent(event: AgentEvent): void {
+	if (event.type !== "assistant_delta") endStream()
 	switch (event.type) {
 		case "status":
 			console.log(colors.dim(`· ${event.message}`))
@@ -100,8 +112,34 @@ function printEvent(event: AgentEvent): void {
 			event.steps.forEach((s, i) => console.log(`  ${i + 1}. ${s}`))
 			console.log("")
 			break
+		case "assistant_delta":
+			// Written raw so the answer appears token by token instead of in one
+			// lump when the model finishes.
+			process.stdout.write(colors.cyan(event.delta))
+			streaming = true
+			break
 		case "assistant":
-			console.log(colors.cyan(event.content))
+			// Already shown as deltas: printing it again would duplicate it.
+			if (!event.streamed) console.log(colors.cyan(event.content))
+			break
+		case "todos": {
+			const mark = { pending: " ", in_progress: "~", completed: "x" }
+			console.log(colors.bold("\nTasks:"))
+			for (const item of event.items)
+				console.log(
+					`  [${mark[item.status]}] ${
+						item.status === "completed" ? colors.dim(item.content) : item.content
+					}`,
+				)
+			console.log("")
+			break
+		}
+		case "subagent":
+			console.log(
+				event.phase === "start"
+					? colors.yellow(`⤷ subagent: ${event.description}`)
+					: colors.dim(`⤶ subagent done (${event.detail ?? "ok"})`),
+			)
 			break
 		case "tool_call": {
 			const preview = JSON.stringify(event.call.arguments).slice(0, 120)
@@ -117,6 +155,7 @@ function printEvent(event: AgentEvent): void {
 			console.log(colors.red(`⚠ Dangerous: ${event.reason}`))
 			break
 		case "done":
+			endStream()
 			// A failed, stopped or truncated run must not be reported as a success.
 			if (event.stopped === "completed")
 				console.log(colors.green(`\n✔ Done in ${event.iterations} iteration(s).`))
@@ -306,15 +345,53 @@ async function main(): Promise<void> {
 				...engineOptions,
 				...(resumeSessionId ? { resume: true } : {}),
 			})
+			const commands = loadCustomCommands(args.project)
 			console.log(
 				colors.bold("OpenForge chat.") +
-					colors.dim(" Type a task, /exit to quit, Ctrl+C to stop a running task.\n"),
+					colors.dim(
+						" Type a task, /exit to quit, /help for commands, Ctrl+C to stop a running task.\n",
+					),
 			)
+			if (commands.length)
+				console.log(
+					colors.dim(
+						`Custom commands: ${commands.map((c) => `/${c.name}`).join(", ")}\n`,
+					),
+				)
 			const stopOnSigint = withSigintCancel(engine)
 			for (;;) {
-				const task = (await rl.question(colors.bold("you> "))).trim()
-				if (!task) continue
-				if (task === "/exit" || task === "/quit") break
+				const input = (await rl.question(colors.bold("you> "))).trim()
+				if (!input) continue
+				if (input === "/exit" || input === "/quit") break
+				if (input === "/help") {
+					console.log(colors.bold("Built-in: ") + "/exit, /quit, /help, /todos")
+					if (commands.length)
+						for (const command of commands)
+							console.log(
+								`  /${command.name.padEnd(14)} ${colors.dim(command.description)} ${colors.dim(`(${command.scope})`)}`,
+							)
+					else console.log(colors.dim("  No custom commands. Add .openforge/commands/<name>.md"))
+					continue
+				}
+				if (input === "/todos") {
+					const todos = engine.todos()
+					if (todos.length === 0) console.log(colors.dim("No task list yet."))
+					else
+						printEvent({ type: "todos", items: todos })
+					continue
+				}
+				// A slash command expands to its stored prompt; anything else is a
+				// plain task. An unknown /name is reported rather than silently sent
+				// to the model as prose.
+				let task = input
+				const expanded = expandSlashCommand(input, commands)
+				if (expanded) {
+					console.log(colors.dim(`(running /${expanded.command.name})`))
+					task = expanded.prompt
+				} else if (input.startsWith("/")) {
+					console.log(colors.yellow(`Unknown command "${input.split(/\s+/)[0]}". Try /help.`))
+					continue
+				}
 				try {
 					printRunSummary(await engine.runTask(task))
 				} catch (error) {
