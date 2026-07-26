@@ -457,9 +457,61 @@ textarea:focus {
 	border-left: 3px solid var(--danger);
 }
 
+.msg-subagent {
+	color: var(--text-dim);
+	border-left: 3px solid var(--accent);
+	font-size: calc(var(--font-size) - 1px);
+}
+
 .msg-text {
 	white-space: pre-wrap;
 	word-break: break-word;
+}
+
+/* ---------- live task list (todo_write) ---------- */
+
+.todo-panel {
+	border-bottom: 1px solid var(--border);
+	padding: 8px 12px;
+	background: var(--bg-raised, transparent);
+	max-height: 30vh;
+	overflow-y: auto;
+}
+
+.todo-head {
+	color: var(--text-dim);
+	font-size: calc(var(--font-size) - 2px);
+	text-transform: uppercase;
+	letter-spacing: 0.06em;
+	margin-bottom: 6px;
+}
+
+.todo {
+	display: flex;
+	gap: 8px;
+	align-items: baseline;
+	padding: 2px 0;
+	font-size: calc(var(--font-size) - 1px);
+}
+
+.todo-mark {
+	width: 1em;
+	flex: none;
+	color: var(--text-dim);
+}
+
+.todo-in_progress {
+	color: var(--accent);
+	font-weight: 600;
+}
+
+.todo-in_progress .todo-mark {
+	color: var(--accent);
+}
+
+.todo-completed {
+	color: var(--text-dim);
+	text-decoration: line-through;
 }
 
 /* ---------- file explorer ---------- */

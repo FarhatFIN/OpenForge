@@ -1,11 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from "react"
-import type { AgentEvent } from "../../core/types"
+import type { AgentEvent, TodoItem } from "../../core/types"
 
 interface ChatItem {
 	id: number
-	kind: "user" | "assistant" | "tool" | "plan" | "status" | "error" | "cancelled"
+	kind:
+		| "user"
+		| "assistant"
+		| "tool"
+		| "plan"
+		| "status"
+		| "error"
+		| "cancelled"
+		| "subagent"
 	text: string
 	detail?: string
+	/** Set while the assistant message is still being streamed. */
+	pending?: boolean
 }
 
 let nextId = 1
@@ -18,10 +28,35 @@ export function Chat(props: {
 	const [task, setTask] = useState("")
 	const [running, setRunning] = useState(false)
 	const [stopping, setStopping] = useState(false)
+	const [todos, setTodos] = useState<TodoItem[]>([])
 	const bottomRef = useRef<HTMLDivElement>(null)
 
 	const push = useCallback((item: Omit<ChatItem, "id">) => {
 		setItems((prev) => [...prev, { ...item, id: nextId++ }])
+	}, [])
+
+	/**
+	 * Append a streamed chunk to the open assistant bubble, starting one if the
+	 * previous item is anything else. Without this every delta would become its
+	 * own message and the answer would arrive shredded into hundreds of bubbles.
+	 */
+	const appendDelta = useCallback((delta: string) => {
+		setItems((prev) => {
+			const last = prev[prev.length - 1]
+			if (last?.kind === "assistant" && last.pending)
+				return [...prev.slice(0, -1), { ...last, text: last.text + delta }]
+			return [...prev, { id: nextId++, kind: "assistant", text: delta, pending: true }]
+		})
+	}, [])
+
+	/** Close the open streamed bubble, replacing it with the final text. */
+	const settleStream = useCallback((content: string) => {
+		setItems((prev) => {
+			const last = prev[prev.length - 1]
+			if (last?.kind === "assistant" && last.pending)
+				return [...prev.slice(0, -1), { ...last, text: content, pending: false }]
+			return [...prev, { id: nextId++, kind: "assistant", text: content }]
+		})
 	}, [])
 
 	useEffect(() => {
@@ -37,8 +72,26 @@ export function Chat(props: {
 						detail: event.steps.map((s, i) => `${i + 1}. ${s}`).join("\n"),
 					})
 					break
+				case "assistant_delta":
+					appendDelta(event.delta)
+					break
 				case "assistant":
-					push({ kind: "assistant", text: event.content })
+					// When it was streamed, replace the in-progress bubble instead of
+					// adding a second copy of the same answer.
+					if (event.streamed) settleStream(event.content)
+					else push({ kind: "assistant", text: event.content })
+					break
+				case "todos":
+					setTodos(event.items)
+					break
+				case "subagent":
+					push({
+						kind: "subagent",
+						text:
+							event.phase === "start"
+								? `⤷ subagent: ${event.description}`
+								: `⤶ subagent finished (${event.detail ?? "ok"})`,
+					})
 					break
 				case "tool_call":
 					push({
@@ -64,7 +117,7 @@ export function Chat(props: {
 					break
 			}
 		})
-	}, [push])
+	}, [push, appendDelta, settleStream])
 
 	useEffect(() => {
 		bottomRef.current?.scrollIntoView({ behavior: "smooth" })
@@ -106,6 +159,21 @@ export function Chat(props: {
 	return (
 		<div className="chat">
 			<div className="panel-title">AI Agent</div>
+			{todos.length > 0 && (
+				<div className="todo-panel">
+					<div className="todo-head">
+						Tasks · {todos.filter((t) => t.status === "completed").length}/{todos.length}
+					</div>
+					{todos.map((item, index) => (
+						<div key={index} className={`todo todo-${item.status}`}>
+							<span className="todo-mark">
+								{item.status === "completed" ? "✓" : item.status === "in_progress" ? "▸" : "○"}
+							</span>
+							<span>{item.content}</span>
+						</div>
+					))}
+				</div>
+			)}
 			<div className="chat-log">
 				{items.length === 0 && (
 					<div className="chat-empty">
