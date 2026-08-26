@@ -27,6 +27,30 @@ function toOllamaMessages(messages: ChatMessage[]): unknown[] {
 	})
 }
 
+/**
+ * Some local models emit tool-call arguments as a JSON *string*
+ * ("{\"path\":\"a.ts\"}") instead of an object. Normalize so the
+ * executor always sees a record; unparseable input is surfaced as
+ * {_raw} so the model gets actionable feedback instead of a crash.
+ */
+function normalizeToolArguments(raw: unknown): Record<string, unknown> {
+	if (typeof raw === "string") {
+		try {
+			const parsed: unknown = JSON.parse(raw || "{}")
+			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+				return parsed as Record<string, unknown>
+			}
+			return { _raw: raw }
+		} catch {
+			return { _raw: raw }
+		}
+	}
+	if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+		return raw as Record<string, unknown>
+	}
+	return {}
+}
+
 export class OllamaProvider implements Provider {
 	readonly id = "ollama"
 	private callCounter = 0
@@ -80,7 +104,7 @@ export class OllamaProvider implements Provider {
 		const toolCalls: ToolCall[] = (data.message?.tool_calls ?? []).map((c) => ({
 			id: `ollama_call_${++this.callCounter}`,
 			name: c.function.name,
-			arguments: c.function.arguments ?? {},
+			arguments: normalizeToolArguments(c.function.arguments),
 		}))
 		return {
 			content: data.message?.content ?? "",

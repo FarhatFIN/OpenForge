@@ -82,7 +82,7 @@ export function builtinToolDefinitions(): ToolDefinition[] {
 		{
 			name: "search_code",
 			description:
-				"Search the project source code. Returns matching lines as path:line: text. Use this before reading files to locate relevant code.",
+				"Search the project source code. Returns matching lines as path:line: text. Use context to include surrounding lines (grep -C style) so you can understand a match without reading the whole file.",
 			parameters: {
 				type: "object",
 				properties: {
@@ -91,6 +91,11 @@ export function builtinToolDefinitions(): ToolDefinition[] {
 					path_filter: {
 						type: "string",
 						description: "Only search files whose path contains this substring.",
+					},
+					context: {
+						type: "number",
+						description:
+							"Lines of surrounding context per match (0-5, default 0). Overlapping windows are merged; matches use ':', context uses '-' like grep.",
 					},
 				},
 				required: ["query"],

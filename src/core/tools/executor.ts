@@ -199,6 +199,7 @@ export class ToolExecutor {
           asString(args.query, "query"),
           args.regex === true,
           typeof args.path_filter === "string" ? args.path_filter : undefined,
+          typeof args.context === "number" ? args.context : 0,
         );
       case "run_terminal":
         return this.runTerminal(
@@ -372,10 +373,67 @@ export class ToolExecutor {
     query: string,
     regex: boolean,
     pathFilter?: string,
+    context = 0,
   ): string {
     const matches = this.ctx.indexer.searchCode(query, { regex, pathFilter });
     if (matches.length === 0) return `No matches for "${query}".`;
-    return matches.map((m) => `${m.path}:${m.line}: ${m.text}`).join("\n");
+
+    const ctxLines = Math.max(0, Math.min(5, Math.floor(context)));
+    if (ctxLines === 0) {
+      return matches.map((m) => `${m.path}:${m.line}: ${m.text}`).join("\n");
+    }
+
+    // grep -C style: per file, merge overlapping [line-ctx, line+ctx] windows.
+    const byFile = new Map<string, Set<number>>();
+    for (const m of matches) {
+      let set = byFile.get(m.path);
+      if (!set) {
+        set = new Set<number>();
+        byFile.set(m.path, set);
+      }
+      set.add(m.line);
+    }
+
+    const out: string[] = [];
+    const MAX_OUT_LINES = 400;
+    for (const [path, hitLines] of byFile) {
+      if (out.length >= MAX_OUT_LINES) break;
+      let all: string[];
+      try {
+        const abs = this.ctx.guard.resolvePath(path, "read");
+        if (!existsSync(abs)) continue;
+        all = readFileSync(abs, "utf8").split(/\r?\n/);
+      } catch {
+        continue; // unreadable file: fall back to bare match lines below
+      }
+
+      const sorted = [...hitLines].sort((a, b) => a - b);
+      const ranges: Array<[number, number]> = [];
+      for (const ln of sorted) {
+        const start = Math.max(1, ln - ctxLines);
+        const end = Math.min(all.length, ln + ctxLines);
+        const last = ranges[ranges.length - 1];
+        if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+        else ranges.push([start, end]);
+      }
+
+      out.push(`${path}:`);
+      for (const [s, e] of ranges) {
+        if (s > 1 && out.push("…") > MAX_OUT_LINES) break;
+        for (let i = s; i <= e; i++) {
+          out.push(`${i}${hitLines.has(i) ? ":" : "-"} ${all[i - 1]}`);
+          if (out.length >= MAX_OUT_LINES) break;
+        }
+        if (e < all.length) out.push("…");
+      }
+      out.push("");
+    }
+
+    const trimmed =
+      out.length >= MAX_OUT_LINES
+        ? `${out.slice(0, MAX_OUT_LINES).join("\n")}\n... output truncated`
+        : out.join("\n").replace(/\n+$/, "");
+    return trimmed || `No matches for "${query}".`;
   }
 
   private async runTerminal(command: string, cwd?: string): Promise<string> {

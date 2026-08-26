@@ -133,6 +133,23 @@ test("search_code returns path:line matches", async () => {
   assert.ok(result.includes("src/math.ts:"));
 });
 
+test("search_code context includes surrounding lines", async () => {
+  const root = makeFixtureProject();
+  const { executor } = await makeExecutor(root);
+  const result = await executor.execute({
+    id: "1",
+    name: "search_code",
+    arguments: { query: "subtract", context: 2 },
+  });
+  assert.ok(result.includes("src/math.ts:"), "file header present");
+  assert.ok(result.includes("4- "), "leading context line with '-' marker");
+  assert.ok(
+    result.includes("5: export function subtract"),
+    "the match itself keeps ':' marker",
+  );
+  assert.ok(result.includes("6- \treturn a - b"), "trailing context line");
+});
+
 test("run_terminal executes approved commands and reports exit codes", async () => {
   const root = makeFixtureProject();
   const { executor } = await makeExecutor(root);
